@@ -1,7 +1,7 @@
 """Spontaneous-activity generators for the perturbation-testing tutorial.
 
 Two models, sharing one base:
-  - `RNN`  — vanilla rate ReLU RNN (noise-driven).
+  - `RNN`  — vanilla rate ReLU RNN.
   - `LIF`  — leaky integrate-and-fire spiking RNN with per-synapse delays,
              deriving from `RNN`.
 
@@ -17,13 +17,13 @@ from models.initialize_signed_weight_matrices import init_signed_W
 class RNN(nn.Module):
     """Vanilla rate RNN and shared base for the spontaneous-activity generators.
 
-    Dynamics: x_t = relu(x_{t-1} @ W + b + noise). No external input — the noise
-    is the only drive. `sign_vector` (optional) enables Dale's law: W is init
+    Dynamics: x_t = relu(x_{t-1} @ W + b + input + noise). The external input
+    term is optional. `sign_vector` (optional) enables Dale's law: W is init
     sign-constrained and E/I-balanced (Sourmpis 2023) and `apply_constraint`
     re-projects the signs after every optimizer step. `LIF` derives from this.
     """
 
-    def __init__(self, n_neurons, sign_vector=None):
+    def __init__(self, n_neurons, sign_vector=None, n_inputs=0):
         super().__init__()
         if sign_vector is not None:
             W0, sign_matrix = init_signed_W(sign_vector, p0=0.5)
@@ -34,11 +34,13 @@ class RNN(nn.Module):
             self.W = nn.Parameter(torch.randn(n_neurons, n_neurons) / n_neurons ** 0.5)
             self.sign_matrix = None
         self.b = nn.Parameter(torch.zeros(n_neurons))
-        # Noise is the only drive of this spontaneous generator, so it must start
-        # nonzero — otherwise a ReLU rate net sits at x=relu(0)=0 with zero
+        # Noise must start nonzero — otherwise a ReLU rate net with no external
+        # input sits at x=relu(0)=0 with zero
         # gradient and never learns.
         self.sigma_noise = nn.Parameter(torch.ones(n_neurons) * 0.1)
         self.scale = nn.Parameter(torch.ones(1))
+        self.input_weights = (nn.Linear(n_inputs, n_neurons, bias=False)
+                              if n_inputs else None)
 
     @torch.no_grad()
     def apply_constraint(self):
@@ -59,10 +61,12 @@ class RNN(nn.Module):
         if eig > spectral_radius_max:
             self.W.data.mul_(spectral_radius_max / eig)
 
-    def generate(self, B, T, device=None, perturb_current=None):
+    def generate(self, B, T, device=None, perturb_current=None, external_input=None):
         # perturb_current: (T, N) added to the pre-activation — the PV-opto hook
         # (+ve drives a unit, large -ve silences it via the ReLU floor).
         device = device or next(self.parameters()).device
+        if external_input is not None:
+            external_input = external_input.to(device)
         N = self.W.shape[1]
         # Warm-start from the previous call's DETACHED end state (no BPTT across
         # calls). Resample B rows (with replacement) from the stored batch so any
@@ -75,6 +79,8 @@ class RNN(nn.Module):
         out = []
         for t in range(T):
             u = x @ self.W + self.b + self.sigma_noise * torch.randn_like(x)
+            if self.input_weights is not None and external_input is not None:
+                u = u + self.input_weights(external_input[:, t])
             if perturb_current is not None:
                 u = u + perturb_current[t]
             x = u.clip(min=0, max=1)
@@ -94,8 +100,9 @@ class LIF(RNN):
     own delay in the past.
     """
 
-    def __init__(self, n_neurons, sign_vector=None, al=0.5, v_thr=0.1, num_delays=3):
-        super().__init__(n_neurons, sign_vector)
+    def __init__(self, n_neurons, sign_vector=None, al=0.5, v_thr=0.1, num_delays=3,
+                 n_inputs=0):
+        super().__init__(n_neurons, sign_vector, n_inputs=n_inputs)
         self.register_buffer("al", torch.tensor(float(al)))
         self.register_buffer("v_thr", torch.tensor(float(v_thr)))
         W_d = nn.functional.one_hot(
@@ -104,8 +111,10 @@ class LIF(RNN):
         self.temp = 1 #nn.Parameter(torch.ones(1) * 0.1)
 
 
-    def generate(self, B, T, device=None, perturb_current=None):
+    def generate(self, B, T, device=None, perturb_current=None, external_input=None):
         device = device or next(self.parameters()).device
+        if external_input is not None:
+            external_input = external_input.to(device)
         N, n_delays = self.W.shape[1], self.W_d.shape[-1]
         # Warm-start the spike buffer (feeds the delayed einsum) AND the membrane
         # from the previous call's DETACHED state. Resample B rows with SHARED
@@ -126,6 +135,8 @@ class LIF(RNN):
         for t in range(T):
             u = torch.einsum("kbi,ijk->bj", torch.stack(z_buffer), W)
             u = u + self.b + self.sigma_noise * torch.randn_like(u)
+            if self.input_weights is not None and external_input is not None:
+                u = u + self.input_weights(external_input[:, t])
             if perturb_current is not None:
                 u = u + perturb_current[t]
             reset = z_buffer[-1].detach() * self.v_thr

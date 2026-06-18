@@ -51,33 +51,44 @@ def shuffled_baselines(z_true, seed=0, feature_fun=None):
 def train(args):
     t0 = time.time()
     print("Loading data...")
-    c_tr, z_tr, c_te, z_te, area_per_neuron, sign_per_neuron = load_data(time_last=False)
+    (c_tr, z_tr, behavior_tr, c_te, z_te, behavior_te,
+     area_per_neuron, sign_per_neuron, behavior_meta) = load_data(
+        time_last=False, include_behavior=True)
     if args.ideal_pv_neurons:                        # else: waveform fast-spiking labels
         sign_per_neuron = (1 - find_PV_neurons()) * 2 - 1
 
     # Spontaneous block (c==0) only, binarised to spikes.
-    z_tr_bin_full = (z_tr[c_tr == 0] > 0).astype(np.float32)
-    z_te_bin = (z_te[c_te == 0] > 0).astype(np.float32)
+    tr_spont = c_tr == 0
+    te_spont = c_te == 0
+    z_tr_bin_full = (z_tr[tr_spont] > 0).astype(np.float32)
+    z_te_bin = (z_te[te_spont] > 0).astype(np.float32)
+    behavior_tr = behavior_tr[tr_spont].astype(np.float32)
+    behavior_te = behavior_te[te_spont].astype(np.float32)
 
     # Score the non-driven (excitatory) units only: the opto clamps driven units
     # identically in data and model, so scoring them would inflate the metrics.
     driven = sign_per_neuron == -1
     keep = ~driven
     n_neurons = z_tr_bin_full.shape[2]
+    n_inputs = behavior_tr.shape[2]
     print(f"  z_train={z_tr_bin_full.shape}  z_test={z_te_bin.shape}  "
+          f"behavior={behavior_meta['names'].tolist()}  "
           f"areas={list(np.unique(area_per_neuron))}  load took {time.time()-t0:.1f}s")
 
     device = torch.device(args.device)
     sign = sign_per_neuron if args.sign_constrained else None
     if args.model == "lif":
-        model = LIF(n_neurons, sign_vector=sign, num_delays=args.num_delays).to(device)
+        model = LIF(n_neurons, sign_vector=sign, num_delays=args.num_delays,
+                    n_inputs=n_inputs).to(device)
     else:
-        model = RNN(n_neurons, sign_vector=sign).to(device)
+        model = RNN(n_neurons, sign_vector=sign, n_inputs=n_inputs).to(device)
     print(f"Model: {args.model}  n_neurons={n_neurons}  device={device}  "
+          f"n_inputs={n_inputs}  "
           f"sign_constrained={args.sign_constrained}  "
           f"params={sum(p.numel() for p in model.parameters() if p.requires_grad):,}")
 
-    train_dl = DataLoader(TensorDataset(torch.tensor(z_tr_bin_full)),
+    train_dl = DataLoader(TensorDataset(torch.tensor(z_tr_bin_full),
+                                        torch.tensor(behavior_tr)),
                           batch_size=args.batch_size, shuffle=True)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.1)
 
@@ -116,11 +127,13 @@ def train(args):
     for epoch in range(1, args.epochs + 1):
         model.train()
         losses = {"trial_matched": [], "trial_averaged": []}
-        for (z_batch,) in train_dl:
+        for z_batch, behavior_batch in train_dl:
             z_batch = z_batch.to(device, non_blocking=True)   # (B, T, N)
+            behavior_batch = behavior_batch.to(device, non_blocking=True)
             B, T, N = z_batch.shape
 
-            z_gen = model.generate(B, T, device)              # free-running (B, T, N)
+            z_gen = model.generate(B, T, device,
+                                   external_input=behavior_batch)  # (B, T, N)
             ta_loss = (low_pass(z_gen).mean(0) - low_pass(z_batch).mean(0)).pow(2).mean()
             tm_loss = trial_matched_mse_loss(low_pass(z_gen), low_pass(z_batch), feature_fun_torch).mean()
 
@@ -132,7 +145,9 @@ def train(args):
             losses["trial_averaged"].append(ta_loss.item())
             losses["trial_matched"].append(tm_loss.item())
 
-        z_pred = model.generate(len(z_te_bin), z_te_bin.shape[1], device=device)
+        behavior_te_t = torch.tensor(behavior_te, dtype=torch.float32, device=device)
+        z_pred = model.generate(len(z_te_bin), z_te_bin.shape[1], device=device,
+                                external_input=behavior_te_t)
         z_pred = z_pred.detach().cpu().numpy()
         metrics = evaluate(z_pred, z_te_bin, feature_fun=feature_fun, time_last=False)
         loss_str = "  ".join(f"{k}={np.mean(v):.3f}" for k, v in losses.items())
@@ -154,11 +169,13 @@ def train(args):
 
     # Perturbation set: raised-cosine LED at the strongest level, added as a
     # shared current to the driven units each step -> (T, N).
-    light, z_pert, meta = get_perturbation_trials(time_last=False)   # (B, T, N)
+    light, z_pert, behavior_pert, meta = get_perturbation_trials(
+        time_last=False, include_behavior=True, behavior_stats=behavior_meta)   # (B, T, N)
     sel = meta["stimulus_name"] == "raised_cosine"
     sel &= meta["level"] == meta["level"][sel].max()
     print(f"Perturbation set: raised_cosine @ level {meta['level'][sel][0]:.1f} ({int(sel.sum())} trials)")
     z_pert, light = (z_pert[sel] > 0).astype(np.float32), light[sel]
+    behavior_pert = behavior_pert[sel].astype(np.float32)
     light_t = torch.tensor(light.mean(0), dtype=torch.float32, device=device)   # (T,)
     drive = torch.tensor(driven.astype(np.float32), device=device)
     perturb_current = args.opto_intensity * light_t[:, None] * drive[None, :]    # (T, N)
@@ -168,8 +185,10 @@ def train(args):
     print(f"Eval masks out {int(driven.sum())} opto-driven units; scoring on "
           f"{int(keep.sum())}/{len(keep)} non-driven units.")
 
-    def final_plot(name, z_data, perturb, title, light=None):
+    def final_plot(name, z_data, behavior_data, perturb, title, light=None):
+        behavior_t = torch.tensor(behavior_data, dtype=torch.float32, device=device)
         z_g = model.generate(len(z_data), z_data.shape[1], device=device,
+                             external_input=behavior_t,
                              perturb_current=perturb).detach().cpu().numpy()
         m = evaluate(z_g[:, :, keep], z_data[:, :, keep],
                      feature_fun=feature_fun_kept, time_last=False)
@@ -182,8 +201,8 @@ def train(args):
         fig, _, _ = plot_rasters(rows, area_per_neuron, keep, f"{title} — {format_metrics(m)}")
         fig.savefig(os.path.join(out_dir, name), dpi=120)
 
-    final_plot("test_rasters.png", z_te_bin, None, "test (no perturbation)")
-    final_plot("perturbation_rasters.png", z_pert, perturb_current,
+    final_plot("test_rasters.png", z_te_bin, behavior_te, None, "test (no perturbation)")
+    final_plot("perturbation_rasters.png", z_pert, behavior_pert, perturb_current,
                f"perturbation test (drive {int(driven.sum())} inhib units)", light=light)
     plt.ioff(); plt.show()
 

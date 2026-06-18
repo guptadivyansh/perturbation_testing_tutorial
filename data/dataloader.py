@@ -40,6 +40,7 @@ TRIAL_DURATION_S = 2.0           # train / test trial duration (DG + spontaneous
 DT = 0.01                        # 10 ms bins
 TRAIN_FRAC = 0.7
 DEFAULT_DRIFTING_CONDITIONS = "ori"   # "ori" | "contrast" | "speed" | "all"
+BEHAVIOR_NAMES = np.array(["pupil_diameter", "running_speed"], dtype="U20")
 # Perturbation-set trial layout (separate from train/test).
 PERTURB_DUR_S = 1.5              # perturbation trials are 1.5 s long
 PERTURB_PRE_S = 0.5              # LED onset placed at t = 0.5 s into the trial
@@ -79,6 +80,72 @@ def _bin_trials(session, unit_ids, trial_starts, n_bins, dt):
     return raster
 
 
+def _interp_trace(sample_times, sample_values, query_times):
+    sample_times = np.asarray(sample_times, dtype=float)
+    sample_values = np.asarray(sample_values, dtype=float)
+    valid = np.isfinite(sample_times) & np.isfinite(sample_values)
+    if not np.any(valid):
+        return np.zeros(query_times.shape, dtype=np.float32)
+    return np.interp(query_times.ravel(), sample_times[valid], sample_values[valid],
+                     left=np.nan, right=np.nan).reshape(query_times.shape)
+
+
+def _pupil_diameter(pupil_data):
+    if "pupil_diameter" in pupil_data:
+        return pupil_data["pupil_diameter"].to_numpy(dtype=float)
+    if "pupil_area" in pupil_data:
+        area = np.clip(pupil_data["pupil_area"].to_numpy(dtype=float), 0.0, None)
+        return np.sqrt(4.0 * area / np.pi)
+    if "pupil_width" in pupil_data and "pupil_height" in pupil_data:
+        width = pupil_data["pupil_width"].to_numpy(dtype=float)
+        height = pupil_data["pupil_height"].to_numpy(dtype=float)
+        return 0.5 * (width + height)
+    if "pupil_width" in pupil_data:
+        return pupil_data["pupil_width"].to_numpy(dtype=float)
+    if "pupil_height" in pupil_data:
+        return pupil_data["pupil_height"].to_numpy(dtype=float)
+    raise ValueError("Pupil data does not contain a diameter, area, width, or height column")
+
+
+def _bin_behavior(session, trial_starts, n_bins, dt):
+    """Return behavior inputs as `(n_trials, n_bins, 2)` float32.
+
+    Channels are pupil diameter and running speed, sampled at spike-bin centers.
+    Missing samples are filled by the channel mean before z-scoring.
+    """
+    query_times = trial_starts[:, None] + (np.arange(n_bins)[None, :] + 0.5) * dt
+
+    pupil_data = session.get_pupil_data()
+    pupil = _interp_trace(pupil_data.index.to_numpy(dtype=float),
+                          _pupil_diameter(pupil_data), query_times)
+
+    running = session.running_speed
+    running_times = 0.5 * (running["start_time"].to_numpy(dtype=float) +
+                           running["end_time"].to_numpy(dtype=float))
+    speed = _interp_trace(running_times, running["velocity"].to_numpy(dtype=float),
+                          query_times)
+
+    behavior = np.stack([pupil, speed], axis=-1).astype(np.float32)
+    for k in range(behavior.shape[-1]):
+        x = behavior[:, :, k]
+        finite = np.isfinite(x)
+        x[~finite] = x[finite].mean() if np.any(finite) else 0.0
+    return behavior
+
+
+def _normalize_behavior(behavior, mean=None, std=None):
+    if mean is None:
+        mean = behavior.mean(axis=(0, 1), keepdims=True)
+    if std is None:
+        std = behavior.std(axis=(0, 1), keepdims=True)
+    behavior = (behavior - mean) / (std + 1e-12)
+    return behavior.astype(np.float32), mean.astype(np.float32), std.astype(np.float32)
+
+
+def _format_behavior(behavior, time_last):
+    return behavior.transpose(0, 2, 1) if time_last else behavior
+
+
 def _condition_codes(dg_table, drifting_conditions):
     """Map drifting-gratings trials to contiguous positive integer condition ids.
 
@@ -107,7 +174,7 @@ def _condition_codes(dg_table, drifting_conditions):
     return np.array([remap[k] for k in keys], dtype=int)
 
 
-def _stratified_split(c, z, train_frac, rng):
+def _stratified_split(c, z, train_frac, rng, behavior=None):
     """Per-condition stratified split into (c_train, z_train, c_test, z_test)."""
     train_idx, test_idx = [], []
     for cond in np.unique(c):
@@ -118,7 +185,10 @@ def _stratified_split(c, z, train_frac, rng):
         test_idx.append(idx[n_train:])
     train_idx = np.concatenate(train_idx) if train_idx else np.array([], dtype=int)
     test_idx = np.concatenate(test_idx) if test_idx else np.array([], dtype=int)
-    return c[train_idx], z[train_idx], c[test_idx], z[test_idx]
+    if behavior is None:
+        return c[train_idx], z[train_idx], c[test_idx], z[test_idx]
+    return (c[train_idx], z[train_idx], behavior[train_idx],
+            c[test_idx], z[test_idx], behavior[test_idx])
 
 
 def _cache_path(cache_root, kind, **kwargs):
@@ -152,7 +222,7 @@ def load_data(session_id=SESSION_ID, dt=DT, trial_duration_s=TRIAL_DURATION_S,
               areas=VISUAL_AREAS, train_frac=TRAIN_FRAC, seed=0,
               cache_root=DEFAULT_CACHE_ROOT,
               drifting_conditions=DEFAULT_DRIFTING_CONDITIONS,
-              use_cache=True, time_last=True):
+              use_cache=True, time_last=True, include_behavior=False):
     """Returns ``c_train, z_train, c_test, z_test, area_per_neuron, sign_per_neuron``.
 
     Rasters are `(n_trials, n_neurons, n_bins)` = (B, N, T) when
@@ -175,6 +245,12 @@ def load_data(session_id=SESSION_ID, dt=DT, trial_duration_s=TRIAL_DURATION_S,
     (default), "contrast", "speed", or "all". Spontaneous trials are
     always `c == 0`.
 
+    If `include_behavior=True`, returns
+    ``c_train, z_train, behavior_train, c_test, z_test, behavior_test,
+    area_per_neuron, sign_per_neuron, behavior_meta``. Behavior channels are
+    pupil diameter and running speed. They are `(B, n_behavior, T)` when
+    `time_last=True`, and `(B, T, n_behavior)` when `time_last=False`.
+
     Results are cached as a `.npz` under `<cache_root>/dataloader/` keyed on
     every parameter that can affect the output. Pass `use_cache=False` to
     bypass.
@@ -191,8 +267,21 @@ def load_data(session_id=SESSION_ID, dt=DT, trial_duration_s=TRIAL_DURATION_S,
             z_train, z_test = d["z_train"], d["z_test"]
             if not time_last:                       # (B, N, T) -> (B, T, N)
                 z_train, z_test = z_train.transpose(0, 2, 1), z_test.transpose(0, 2, 1)
-            return (d["c_train"], z_train, d["c_test"], z_test,
-                    d["area_per_neuron"], d["sign_per_neuron"])
+            if include_behavior and "behavior_train" in d.files:
+                behavior_train = _format_behavior(d["behavior_train"], time_last)
+                behavior_test = _format_behavior(d["behavior_test"], time_last)
+                behavior_meta = {"names": d["behavior_names"],
+                                 "mean": d["behavior_mean"],
+                                 "std": d["behavior_std"]}
+                return (d["c_train"], z_train, behavior_train,
+                        d["c_test"], z_test, behavior_test,
+                        d["area_per_neuron"], d["sign_per_neuron"],
+                        behavior_meta)
+            if include_behavior:
+                pass
+            else:
+                return (d["c_train"], z_train, d["c_test"], z_test,
+                        d["area_per_neuron"], d["sign_per_neuron"])
         # Old cache (pre-signs) — fall through to recompute everything.
 
     AtoT = AllenToTensor(session_id=session_id, stimulus="drifting_gratings",
@@ -220,6 +309,7 @@ def load_data(session_id=SESSION_ID, dt=DT, trial_duration_s=TRIAL_DURATION_S,
     dg_starts = dg_table["start_time"].to_numpy()
     c_dg = _condition_codes(dg_table, drifting_conditions)
     z_dg = _bin_trials(session, unit_ids, dg_starts, n_bins, dt)
+    behavior_dg = _bin_behavior(session, dg_starts, n_bins, dt) if include_behavior else None
 
     # --- Spontaneous ---------------------------------------------------------
     spont = session.get_stimulus_table(stimulus_names="spontaneous")
@@ -231,20 +321,43 @@ def load_data(session_id=SESSION_ID, dt=DT, trial_duration_s=TRIAL_DURATION_S,
     spont_starts = np.asarray(spont_starts)
     z_spont = _bin_trials(session, unit_ids, spont_starts, n_bins, dt)
     c_spont = np.zeros(len(spont_starts), dtype=int)
+    behavior_spont = _bin_behavior(session, spont_starts, n_bins, dt) if include_behavior else None
 
     # --- 70/30 stratified split over the in-distribution sets ---------------
     c_in = np.concatenate([c_dg, c_spont])
     z_in = np.concatenate([z_dg, z_spont], axis=0)
+    behavior_in = None
+    if include_behavior:
+        behavior_in = np.concatenate([behavior_dg, behavior_spont], axis=0)
+        behavior_in, behavior_mean, behavior_std = _normalize_behavior(behavior_in)
     rng = np.random.default_rng(seed)
-    c_train, z_train, c_test, z_test = _stratified_split(c_in, z_in, train_frac, rng)
+    split = _stratified_split(c_in, z_in, train_frac, rng, behavior=behavior_in)
+    if include_behavior:
+        c_train, z_train, behavior_train, c_test, z_test, behavior_test = split
+    else:
+        c_train, z_train, c_test, z_test = split
 
     if use_cache:
-        np.savez(cache_file, c_train=c_train, z_train=z_train,
-                 c_test=c_test, z_test=z_test,
-                 area_per_neuron=area_per_neuron,
-                 sign_per_neuron=sign_per_neuron)
+        cache_data = dict(c_train=c_train, z_train=z_train,
+                          c_test=c_test, z_test=z_test,
+                          area_per_neuron=area_per_neuron,
+                          sign_per_neuron=sign_per_neuron)
+        if include_behavior:
+            cache_data.update(behavior_train=behavior_train,
+                              behavior_test=behavior_test,
+                              behavior_names=BEHAVIOR_NAMES,
+                              behavior_mean=behavior_mean,
+                              behavior_std=behavior_std)
+        np.savez(cache_file, **cache_data)
     if not time_last:                               # (B, N, T) -> (B, T, N)
         z_train, z_test = z_train.transpose(0, 2, 1), z_test.transpose(0, 2, 1)
+    if include_behavior:
+        behavior_meta = {"names": BEHAVIOR_NAMES,
+                         "mean": behavior_mean,
+                         "std": behavior_std}
+        return (c_train, z_train, _format_behavior(behavior_train, time_last),
+                c_test, z_test, _format_behavior(behavior_test, time_last),
+                area_per_neuron, sign_per_neuron, behavior_meta)
     return c_train, z_train, c_test, z_test, area_per_neuron, sign_per_neuron
 
 
@@ -386,8 +499,12 @@ def get_perturbation_trials(session_id=SESSION_ID, dt=DT,
                             sham_buffer_s=SHAM_BUFFER_S,
                             cache_root=DEFAULT_CACHE_ROOT,
                             include_sham=True,
-                            use_cache=True, time_last=True):
+                            use_cache=True, time_last=True,
+                            include_behavior=False,
+                            behavior_stats=None):
     """Returns ``(light, z, meta)`` for the perturbation evaluation set.
+
+    With `include_behavior=True`, returns ``(light, z, behavior, meta)``.
 
     `z` is `(n_trials, n_neurons, n_bins)` = (B, N, T) when `time_last=True`
     (default); pass `time_last=False` for (B, T, N). Neurons are area-sorted
@@ -408,6 +525,9 @@ def get_perturbation_trials(session_id=SESSION_ID, dt=DT,
     Outputs:
         light:  (n_trials, n_bins) float32 — LED intensity i(t) per trial.
         z:      (n_trials, n_neurons, n_bins) int8 — spike counts per bin.
+        behavior, if requested:
+                (n_trials, n_behavior, n_bins) when `time_last=True`, else
+                (n_trials, n_bins, n_behavior).
         meta:   dict with per-trial labels:
             - 'kind':         'opto' or 'sham' (length n_trials)
             - 'stimulus_name': waveform name for opto trials, '' for sham
@@ -425,7 +545,16 @@ def get_perturbation_trials(session_id=SESSION_ID, dt=DT,
                 "level": d["level"], "duration": d["duration"],
                 "condition": d["condition"]}
         z = d["z"] if time_last else d["z"].transpose(0, 2, 1)
-        return d["light"], z, meta
+        if include_behavior and "behavior" in d.files:
+            mean = behavior_stats["mean"] if behavior_stats is not None else None
+            std = behavior_stats["std"] if behavior_stats is not None else None
+            behavior, mean, std = _normalize_behavior(d["behavior"], mean, std)
+            meta["behavior_names"] = d["behavior_names"]
+            meta["behavior_mean"] = mean
+            meta["behavior_std"] = std
+            return d["light"], z, _format_behavior(behavior, time_last), meta
+        if not include_behavior:
+            return d["light"], z, meta
 
     AtoT = AllenToTensor(session_id=session_id, stimulus="drifting_gratings",
                          dt=dt, cache_root=cache_root, verbose=True)
@@ -442,6 +571,7 @@ def get_perturbation_trials(session_id=SESSION_ID, dt=DT,
     # --- Opto trial windows (LED onset at t = perturb_pre_s) ----------------
     opto_starts = np.asarray(opto["start_time"]) - perturb_pre_s
     z_opto = _bin_trials(session, unit_ids, opto_starts, n_bins, dt)
+    behavior_opto = _bin_behavior(session, opto_starts, n_bins, dt) if include_behavior else None
     light_opto = np.zeros((n_opto, n_bins), dtype=np.float32)
     for i, (_, row) in enumerate(opto.iterrows()):
         light_opto[i] = opto_waveform(row["stimulus_name"],
@@ -458,6 +588,14 @@ def get_perturbation_trials(session_id=SESSION_ID, dt=DT,
                 "level": np.array(level), "duration": np.array(duration),
                 "condition": perturbation_condition_from_light(light_opto)}
         z_opto = z_opto if time_last else z_opto.transpose(0, 2, 1)
+        if include_behavior:
+            mean = behavior_stats["mean"] if behavior_stats is not None else None
+            std = behavior_stats["std"] if behavior_stats is not None else None
+            behavior_opto, mean, std = _normalize_behavior(behavior_opto, mean, std)
+            meta["behavior_names"] = BEHAVIOR_NAMES
+            meta["behavior_mean"] = mean
+            meta["behavior_std"] = std
+            return light_opto, z_opto, _format_behavior(behavior_opto, time_last), meta
         return light_opto, z_opto, meta
 
     # --- In-block sham segments (LED-free, `sham_buffer_s` from any LED) ---
@@ -465,11 +603,15 @@ def get_perturbation_trials(session_id=SESSION_ID, dt=DT,
     if len(sham_starts) == 0:
         light = light_opto
         z = z_opto
+        behavior = behavior_opto
     else:
         z_sham = _bin_trials(session, unit_ids, sham_starts, n_bins, dt)
+        behavior_sham = _bin_behavior(session, sham_starts, n_bins, dt) if include_behavior else None
         light_sham = np.zeros((len(sham_starts), n_bins), dtype=np.float32)
         light = np.concatenate([light_opto, light_sham], axis=0)
         z = np.concatenate([z_opto, z_sham], axis=0)
+        behavior = (np.concatenate([behavior_opto, behavior_sham], axis=0)
+                    if include_behavior else None)
         kind.extend(["sham"] * len(sham_starts))
         stim.extend([""] * len(sham_starts))
         level.extend([0.0] * len(sham_starts))
@@ -479,9 +621,20 @@ def get_perturbation_trials(session_id=SESSION_ID, dt=DT,
             "level": np.array(level), "duration": np.array(duration),
             "condition": perturbation_condition_from_light(light)}
     if use_cache:
-        np.savez(cache_file, light=light, z=z, **meta)
+        cache_data = dict(light=light, z=z, **meta)
+        if include_behavior:
+            cache_data.update(behavior=behavior, behavior_names=BEHAVIOR_NAMES)
+        np.savez(cache_file, **cache_data)
     if not time_last:                               # (B, N, T) -> (B, T, N)
         z = z.transpose(0, 2, 1)
+    if include_behavior:
+        mean = behavior_stats["mean"] if behavior_stats is not None else None
+        std = behavior_stats["std"] if behavior_stats is not None else None
+        behavior, mean, std = _normalize_behavior(behavior, mean, std)
+        meta["behavior_names"] = BEHAVIOR_NAMES
+        meta["behavior_mean"] = mean
+        meta["behavior_std"] = std
+        return light, z, _format_behavior(behavior, time_last), meta
     return light, z, meta
 
 
