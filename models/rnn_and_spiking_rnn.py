@@ -23,7 +23,7 @@ class RNN(nn.Module):
     re-projects the signs after every optimizer step. `LIF` derives from this.
     """
 
-    def __init__(self, n_neurons, sign_vector=None, n_inputs=0):
+    def __init__(self, n_neurons, sign_vector=None, n_inputs=0, behavior_hidden=16):
         super().__init__()
         if sign_vector is not None:
             W0, sign_matrix = init_signed_W(sign_vector, p0=0.5)
@@ -39,8 +39,15 @@ class RNN(nn.Module):
         # gradient and never learns.
         self.sigma_noise = nn.Parameter(torch.ones(n_neurons) * 0.1)
         self.scale = nn.Parameter(torch.ones(1))
-        self.input_weights = (nn.Linear(n_inputs, n_neurons, bias=False)
-                              if n_inputs else None)
+        # Behavioral drive: a small MLP maps the behavioral inputs (e.g.
+        # log-pupil + running speed) to a per-neuron current. GELU gives it a
+        # mild nonlinearity so arousal/locomotion can modulate units in a
+        # non-monotone way rather than as a single linear projection.
+        self.behavior_mlp = (nn.Sequential(
+            nn.Linear(n_inputs, behavior_hidden),
+            nn.GELU(),
+            nn.Linear(behavior_hidden, n_neurons),
+        ) if n_inputs else None)
 
     @torch.no_grad()
     def apply_constraint(self):
@@ -62,14 +69,19 @@ class RNN(nn.Module):
             self.W.data.mul_(spectral_radius_max / eig)
 
     def _behavior_drive(self, external_input_t):
-        return self.input_weights(external_input_t)
+        return self.behavior_mlp(external_input_t)
 
-    def generate(self, B, T, device=None, perturb_current=None, external_input=None):
+    def generate(self, B, T, device=None, perturb_current=None, external_input=None,
+                 behavior_scale=1.0):
         # perturb_current: (T, N) added to the pre-activation — the PV-opto hook
         # (+ve drives a unit, large -ve silences it via the ReLU floor).
+        # behavior_scale: down-weights the behavioral inputs at eval time. The
+        # perturbation block's pupil distribution is ~10x stronger than the
+        # spontaneous training distribution, so scaling it down (~0.1) keeps the
+        # behavioral drive from overwhelming the recurrent dynamics.
         device = device or next(self.parameters()).device
         if external_input is not None:
-            external_input = external_input.to(device)
+            external_input = external_input.to(device) * behavior_scale
         N = self.W.shape[1]
         # Warm-start from the previous call's DETACHED end state (no BPTT across
         # calls). Resample B rows (with replacement) from the stored batch so any
@@ -82,7 +94,7 @@ class RNN(nn.Module):
         out = []
         for t in range(T):
             u = x @ self.W + self.b + self.sigma_noise * torch.randn_like(x)
-            if self.input_weights is not None and external_input is not None:
+            if self.behavior_mlp is not None and external_input is not None:
                 u = u + self._behavior_drive(external_input[:, t])
             if perturb_current is not None:
                 u = u + perturb_current[t]
@@ -104,8 +116,9 @@ class LIF(RNN):
     """
 
     def __init__(self, n_neurons, sign_vector=None, al=0.5, v_thr=0.1, num_delays=3,
-                 n_inputs=0):
-        super().__init__(n_neurons, sign_vector, n_inputs=n_inputs)
+                 n_inputs=0, behavior_hidden=16):
+        super().__init__(n_neurons, sign_vector, n_inputs=n_inputs,
+                         behavior_hidden=behavior_hidden)
         self.register_buffer("al", torch.tensor(float(al)))
         self.register_buffer("v_thr", torch.tensor(float(v_thr)))
         W_d = nn.functional.one_hot(
@@ -114,10 +127,11 @@ class LIF(RNN):
         self.temp = 1 #nn.Parameter(torch.ones(1) * 0.1)
 
 
-    def generate(self, B, T, device=None, perturb_current=None, external_input=None):
+    def generate(self, B, T, device=None, perturb_current=None, external_input=None,
+                 behavior_scale=1.0):
         device = device or next(self.parameters()).device
         if external_input is not None:
-            external_input = external_input.to(device)
+            external_input = external_input.to(device) * behavior_scale
         N, n_delays = self.W.shape[1], self.W_d.shape[-1]
         # Warm-start the spike buffer (feeds the delayed einsum) AND the membrane
         # from the previous call's DETACHED state. Resample B rows with SHARED
@@ -138,7 +152,7 @@ class LIF(RNN):
         for t in range(T):
             u = torch.einsum("kbi,ijk->bj", torch.stack(z_buffer), W)
             u = u + self.b + self.sigma_noise * torch.randn_like(u)
-            if self.input_weights is not None and external_input is not None:
+            if self.behavior_mlp is not None and external_input is not None:
                 u = u + self._behavior_drive(external_input[:, t])
             if perturb_current is not None:
                 u = u + perturb_current[t]

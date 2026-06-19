@@ -191,10 +191,12 @@ def train(args):
     print(f"Eval masks out {int(driven.sum())} opto-driven units; scoring on "
           f"{int(keep.sum())}/{len(keep)} non-driven units.")
 
-    def final_plot(name, z_data, behavior_data, perturb, title, light=None):
+    def final_plot(name, z_data, behavior_data, perturb, title, light=None,
+                   behavior_scale=1.0):
         behavior_t = torch.tensor(behavior_data, dtype=torch.float32, device=device)
         z_g = model.generate(len(z_data), z_data.shape[1], device=device,
                              external_input=behavior_t,
+                             behavior_scale=behavior_scale,
                              perturb_current=perturb).detach().cpu().numpy()
         m = evaluate(z_g[:, :, keep], z_data[:, :, keep],
                      feature_fun=feature_fun_kept, time_last=False)
@@ -212,8 +214,12 @@ def train(args):
         fig.savefig(os.path.join(out_dir, name), dpi=120)
 
     final_plot("test_rasters.png", z_te_bin, behavior_te, None, "test (no perturbation)")
+    # The perturbation block's pupil distribution is ~10x stronger than the
+    # spontaneous training distribution, so down-scale the behavioral drive here
+    # (default 0.1) to avoid overwhelming the network at test time.
     final_plot("perturbation_rasters.png", z_pert, behavior_pert, perturb_current,
-               f"perturbation test (drive {int(driven.sum())} inhib units)", light=light)
+               f"perturbation test (drive {int(driven.sum())} inhib units)", light=light,
+               behavior_scale=args.behavior_test_scale)
     plt.ioff(); plt.show()
 
 
@@ -229,6 +235,10 @@ if __name__ == "__main__":
     p.add_argument("--opto_intensity", type=float, default=0.5)
     p.add_argument("--sign-constrained", action="store_true")
     p.add_argument("--behavior-drive", action="store_true")
+    p.add_argument("--behavior-test-scale", type=float, default=0.1,
+                   help="scale applied to the behavioral drive during "
+                        "perturbation testing; the perturbation pupil "
+                        "distribution is ~10x stronger than in training.")
     p.add_argument("--ideal-pv-neurons", action="store_true")
     p.add_argument("--run-dir", default=None)
     p.add_argument("--device", default="auto")

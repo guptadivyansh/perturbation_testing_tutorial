@@ -40,7 +40,7 @@ TRIAL_DURATION_S = 2.0           # train / test trial duration (DG + spontaneous
 DT = 0.01                        # 10 ms bins
 TRAIN_FRAC = 0.7
 DEFAULT_DRIFTING_CONDITIONS = "ori"   # "ori" | "contrast" | "speed" | "all"
-BEHAVIOR_NAMES = np.array(["pupil_diameter", "running_speed"], dtype="U20")
+BEHAVIOR_NAMES = np.array(["log_pupil_area", "running_speed"], dtype="U20")
 # Perturbation-set trial layout (separate from train/test).
 PERTURB_DUR_S = 1.5              # perturbation trials are 1.5 s long
 PERTURB_PRE_S = 0.5              # LED onset placed at t = 0.5 s into the trial
@@ -110,7 +110,11 @@ def _pupil_diameter(pupil_data):
 def _bin_behavior(session, trial_starts, n_bins, dt):
     """Return behavior inputs as `(n_trials, n_bins, 2)` float32.
 
-    Channels are pupil diameter and running speed, sampled at spike-bin centers.
+    Channels are log pupil area and running speed, sampled at spike-bin centers.
+    The pupil channel is log-transformed: pupil area spans a wide, right-skewed
+    range, so the log compresses it to a roughly symmetric scale before the
+    behavior is z-scored downstream. (log-area = 2*log-diameter + const, so this
+    is equivalent to logging the derived diameter once the channel is z-scored.)
     Missing samples are filled by the channel mean before z-scoring.
     """
     query_times = trial_starts[:, None] + (np.arange(n_bins)[None, :] + 0.5) * dt
@@ -118,6 +122,10 @@ def _bin_behavior(session, trial_starts, n_bins, dt):
     pupil_data = session.get_pupil_data()
     pupil = _interp_trace(pupil_data.index.to_numpy(dtype=float),
                           _pupil_diameter(pupil_data), query_times)
+    # Log-transform the pupil area. Non-positive / missing samples become
+    # non-finite and are filled with the channel mean below.
+    with np.errstate(invalid="ignore", divide="ignore"):
+        pupil = np.log(pupil)
 
     running = session.running_speed
     running_times = 0.5 * (running["start_time"].to_numpy(dtype=float) +
