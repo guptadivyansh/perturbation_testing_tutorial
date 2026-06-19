@@ -235,7 +235,7 @@ if __name__ == "__main__":
     p.add_argument("--opto_intensity", type=float, default=0.5)
     p.add_argument("--sign-constrained", action="store_true")
     p.add_argument("--behavior-drive", action="store_true")
-    p.add_argument("--behavior-test-scale", type=float, default=0.1,
+    p.add_argument("--behavior-test-scale", type=float, default=1.0,
                    help="scale applied to the behavioral drive during "
                         "perturbation testing; the perturbation pupil "
                         "distribution is ~10x stronger than in training.")
