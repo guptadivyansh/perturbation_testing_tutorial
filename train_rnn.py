@@ -70,7 +70,8 @@ def train(args):
     driven = sign_per_neuron == -1
     keep = ~driven
     n_neurons = z_tr_bin_full.shape[2]
-    n_inputs = behavior_tr.shape[2]
+    n_behavior_inputs = behavior_tr.shape[2]
+    n_inputs = n_behavior_inputs if args.behavior_drive else 0
     print(f"  z_train={z_tr_bin_full.shape}  z_test={z_te_bin.shape}  "
           f"behavior={behavior_meta['names'].tolist()}  "
           f"areas={list(np.unique(area_per_neuron))}  load took {time.time()-t0:.1f}s")
@@ -79,15 +80,13 @@ def train(args):
     sign = sign_per_neuron if args.sign_constrained else None
     if args.model == "lif":
         model = LIF(n_neurons, sign_vector=sign, num_delays=args.num_delays,
-                    n_inputs=n_inputs,
-                    behavior_sigmoid=args.behavior_sigmoid).to(device)
+                    n_inputs=n_inputs).to(device)
     else:
-        model = RNN(n_neurons, sign_vector=sign, n_inputs=n_inputs,
-                    behavior_sigmoid=args.behavior_sigmoid).to(device)
+        model = RNN(n_neurons, sign_vector=sign, n_inputs=n_inputs).to(device)
     print(f"Model: {args.model}  n_neurons={n_neurons}  device={device}  "
-          f"n_inputs={n_inputs}  "
+          f"n_inputs={n_inputs}/{n_behavior_inputs}  "
           f"sign_constrained={args.sign_constrained}  "
-          f"behavior_sigmoid={args.behavior_sigmoid}  "
+          f"behavior_drive={args.behavior_drive}  "
           f"params={sum(p.numel() for p in model.parameters() if p.requires_grad):,}")
 
     train_dl = DataLoader(TensorDataset(torch.tensor(z_tr_bin_full),
@@ -229,7 +228,7 @@ if __name__ == "__main__":
     p.add_argument("--coeff_tm", type=float, default=0.3)
     p.add_argument("--opto_intensity", type=float, default=0.5)
     p.add_argument("--sign-constrained", action="store_true")
-    p.add_argument("--behavior-sigmoid", action="store_true")
+    p.add_argument("--behavior-drive", action="store_true")
     p.add_argument("--ideal-pv-neurons", action="store_true")
     p.add_argument("--run-dir", default=None)
     p.add_argument("--device", default="auto")

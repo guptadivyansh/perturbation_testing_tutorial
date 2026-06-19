@@ -1,0 +1,4 @@
+data/*
+data/cache/dataloader/load_data_sess=829720705_dt=0.01_dur=2.0_areas=VISp-VISrl-VISl-VISal-VISpm-VISam_frac=0.7_seed=0_cond=ori.npz
+*.pyc
+*/__pycache__/*.pyc

@@ -23,7 +23,7 @@ class RNN(nn.Module):
     re-projects the signs after every optimizer step. `LIF` derives from this.
     """
 
-    def __init__(self, n_neurons, sign_vector=None, n_inputs=0, behavior_sigmoid=False):
+    def __init__(self, n_neurons, sign_vector=None, n_inputs=0):
         super().__init__()
         if sign_vector is not None:
             W0, sign_matrix = init_signed_W(sign_vector, p0=0.5)
@@ -41,7 +41,6 @@ class RNN(nn.Module):
         self.scale = nn.Parameter(torch.ones(1))
         self.input_weights = (nn.Linear(n_inputs, n_neurons, bias=False)
                               if n_inputs else None)
-        self.behavior_sigmoid = bool(behavior_sigmoid)
 
     @torch.no_grad()
     def apply_constraint(self):
@@ -63,11 +62,7 @@ class RNN(nn.Module):
             self.W.data.mul_(spectral_radius_max / eig)
 
     def _behavior_drive(self, external_input_t):
-        behavior_drive = self.input_weights(external_input_t)
-        if self.behavior_sigmoid:
-            # Centered sigmoid: zero projected behavior adds zero external current.
-            behavior_drive = 2.0 * torch.sigmoid(behavior_drive) - 1.0
-        return behavior_drive
+        return self.input_weights(external_input_t)
 
     def generate(self, B, T, device=None, perturb_current=None, external_input=None):
         # perturb_current: (T, N) added to the pre-activation — the PV-opto hook
@@ -109,9 +104,8 @@ class LIF(RNN):
     """
 
     def __init__(self, n_neurons, sign_vector=None, al=0.5, v_thr=0.1, num_delays=3,
-                 n_inputs=0, behavior_sigmoid=False):
-        super().__init__(n_neurons, sign_vector, n_inputs=n_inputs,
-                         behavior_sigmoid=behavior_sigmoid)
+                 n_inputs=0):
+        super().__init__(n_neurons, sign_vector, n_inputs=n_inputs)
         self.register_buffer("al", torch.tensor(float(al)))
         self.register_buffer("v_thr", torch.tensor(float(v_thr)))
         W_d = nn.functional.one_hot(
