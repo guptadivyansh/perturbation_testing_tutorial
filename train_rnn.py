@@ -152,16 +152,17 @@ def train(args):
     os.makedirs(out_dir, exist_ok=True)
     fig.savefig(os.path.join(out_dir, "rasters.png"), dpi=120)
 
-    # Perturbation set: raised-cosine LED at the strongest level, added as a
-    # shared current to the driven units each step -> (T, N).
+    # Perturbation set: all LED-on opto trials, with each trial's light trace
+    # added as current to the driven units each step -> (B, T, N).
     light, z_pert, meta = get_perturbation_trials(time_last=False)   # (B, T, N)
-    sel = meta["stimulus_name"] == "raised_cosine"
-    sel &= meta["level"] == meta["level"][sel].max()
-    print(f"Perturbation set: raised_cosine @ level {meta['level'][sel][0]:.1f} ({int(sel.sum())} trials)")
+    sel = meta["kind"] == "opto"
+    names, counts = np.unique(meta["stimulus_name"][sel], return_counts=True)
+    summary = ", ".join(f"{name}={count}" for name, count in zip(names, counts))
+    print(f"Perturbation set: all opto trials ({int(sel.sum())} trials: {summary})")
     z_pert, light = (z_pert[sel] > 0).astype(np.float32), light[sel]
-    light_t = torch.tensor(light.mean(0), dtype=torch.float32, device=device)   # (T,)
+    light_t = torch.tensor(light, dtype=torch.float32, device=device)   # (B, T)
     drive = torch.tensor(driven.astype(np.float32), device=device)
-    perturb_current = args.opto_intensity * light_t[:, None] * drive[None, :]    # (T, N)
+    perturb_current = args.opto_intensity * light_t[:, :, None] * drive[None, None, :]
 
     feature_fun_kept = make_population_oscillation_features(
         area_per_neuron=area_per_neuron[keep], z_train=z_tr_bin_full[:, :, keep], dt=DT)
@@ -174,11 +175,18 @@ def train(args):
         m = evaluate(z_g[:, :, keep], z_data[:, :, keep],
                      feature_fun=feature_fun_kept, time_last=False)
         print(f"{title} | {format_metrics(m)}")
-        pairs = matched_pairs(z_data[:, :, keep], z_g[:, :, keep], feature_fun_kept, k=2)
         rows = [("trial-avg", z_data.mean(0), z_g.mean(0),
                  None if light is None else light.mean(0))]
-        rows += [(f"gt{gj}/gen{gi}", z_data[gj], z_g[gi],
-                  None if light is None else light[gj]) for gj, gi, _ in pairs]
+        if light is None:
+            pairs = matched_pairs(z_data[:, :, keep], z_g[:, :, keep], feature_fun_kept, k=2)
+            rows += [(f"gt{gj}/gen{gi}", z_data[gj], z_g[gi], None)
+                     for gj, gi, _ in pairs]
+        else:
+            f_g = np.asarray(feature_fun_kept(z_g[:, :, keep]))
+            f_d = np.asarray(feature_fun_kept(z_data[:, :, keep]))
+            trial_mse = ((f_g - f_d) ** 2).mean(1)
+            rows += [(f"trial {i}", z_data[i], z_g[i], light[i])
+                     for i in np.argsort(trial_mse)[:2]]
         fig, _, _ = plot_rasters(rows, area_per_neuron, keep, f"{title} — {format_metrics(m)}")
         fig.savefig(os.path.join(out_dir, name), dpi=120)
 
