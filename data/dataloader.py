@@ -671,37 +671,53 @@ def _first_drifting_idx(c):
     return int(idx[0]) if len(idx) else 0
 
 
+def _plot_behavior_lines(ax, t_axis, behavior, behavior_names):
+    for k, name in enumerate(behavior_names):
+        ax.plot(t_axis, behavior[k], lw=1.0, label=name)
+    ax.axhline(0.0, color="0.6", lw=0.5)
+    ax.margins(x=0)
+    ax.tick_params(axis="both", labelsize=6)
+    ax.legend(fontsize=6, loc="upper right")
+
+
 def _plot_rasters_and_decoding(c_tr, z_tr, c_te, z_te, dt,
+                               behavior_tr, behavior_te, behavior_names,
                                per_area_results, area_names, n_per_area,
                                out="figures/dataloader_summary.png"):
-    """Figure 1: top row = example train/test rasters.
+    """Figure 1: top row = example train/test rasters + behavior.
     Bottom row = per-area confusion matrices (with train/test accuracy).
     Perturbation trials are deliberately not shown here — see figure 2."""
     import matplotlib.pyplot as plt
 
-    fig = plt.figure(figsize=(16, 9), constrained_layout=True)
+    fig = plt.figure(figsize=(16, 10), constrained_layout=True)
     sf_top, sf_bot = fig.subfigures(2, 1, height_ratios=[1, 1.2])
 
     # --- Top row: example rasters (train + test only) --------------------
     sf_top.suptitle(f"Example single-trial rasters — {sum(n_per_area)} neurons "
                     f"({', '.join(area_names)})")
-    axes_t = sf_top.subplots(1, 2, sharey=True)
+    axes_t = sf_top.subplots(2, 2, sharex="col",
+                             gridspec_kw={"height_ratios": [3, 1]})
 
     i_tr = _first_drifting_idx(c_tr)
     i_te = _first_drifting_idx(c_te)
     cum = np.cumsum([0] + list(n_per_area))
-    for ax, name, z, c_id in zip(
-            axes_t,
+    for col, (name, z, behavior, c_id) in enumerate(zip(
             ["train", "test"],
             [z_tr[i_tr], z_te[i_te]],
-            [c_tr[i_tr], c_te[i_te]]):
-        ax.imshow(z, aspect="auto", cmap="binary",
-                  extent=[0.0, z.shape[1] * dt, z.shape[0], 0])
+            [behavior_tr[i_tr], behavior_te[i_te]],
+            [c_tr[i_tr], c_te[i_te]])):
+        ax_raster = axes_t[0, col]
+        ax_behavior = axes_t[1, col]
+        t_axis = np.arange(z.shape[1]) * dt
+        ax_raster.imshow(z, aspect="auto", cmap="binary",
+                         extent=[0.0, z.shape[1] * dt, z.shape[0], 0])
         for b in cum[1:-1]:
-            ax.axhline(b, color="r", lw=0.5, alpha=0.6)
-        ax.set_title(f"{name} trial (c={c_id})")
-        ax.set_xlabel("time (s)")
-    axes_t[0].set_ylabel("neuron (grouped by area)")
+            ax_raster.axhline(b, color="r", lw=0.5, alpha=0.6)
+        ax_raster.set_title(f"{name} trial (c={c_id})")
+        _plot_behavior_lines(ax_behavior, t_axis, behavior, behavior_names)
+        ax_behavior.set_xlabel("time (s)")
+    axes_t[0, 0].set_ylabel("neuron (grouped by area)")
+    axes_t[1, 0].set_ylabel("behavior z")
 
     # --- Bottom row: per-area confusion matrices -------------------------
     valid = [r for r in per_area_results if r[4] is not None]
@@ -725,14 +741,15 @@ def _plot_rasters_and_decoding(c_tr, z_tr, c_te, z_te, dt,
     plt.show()
 
 
-def _plot_perturbation(light, z, meta, dt, area_names, n_per_area,
+def _plot_perturbation(light, z, behavior, meta, dt, area_names, n_per_area,
+                       behavior_names,
                        perturb_pre_s=PERTURB_PRE_S,
                        out="figures/dataloader_perturbation.png"):
-    """Figure 2: per-condition grid of trial-averaged activity + i(t).
+    """Figure 2: per-condition grid of trial-averaged activity + inputs.
 
     Restricted to sham + the strongest level (2.0) of each waveform — 4 columns.
     Top row: trial-averaged firing rate (Hz), neurons grouped by area.
-    Bottom row: i(t) for one example trial of that condition."""
+    Middle/bottom rows: i(t) and trial-averaged behavior for each condition."""
     import matplotlib.pyplot as plt
 
     cid = meta["condition"]
@@ -755,16 +772,18 @@ def _plot_perturbation(light, z, meta, dt, area_names, n_per_area,
     vmax = 100.0
     # Light example: first trial of each condition.
     light_examples = [light[np.where(cid == c)[0][0]] for c in conditions]
+    behavior_avgs = [behavior[cid == c].mean(axis=0) for c in conditions]
     y_light_max = max(2.1, float(max(s.max() for s in light_examples) * 1.1))
 
-    fig, axes = plt.subplots(2, n_cond, figsize=(2.6 * n_cond + 1.2, 7.5),
-                             gridspec_kw={"height_ratios": [3, 0.7]},
+    fig, axes = plt.subplots(3, n_cond, figsize=(2.6 * n_cond + 1.2, 8.6),
+                             gridspec_kw={"height_ratios": [3, 0.7, 0.9]},
                              sharex=True, squeeze=False)
 
     cum = np.cumsum([0] + list(n_per_area))
     for col, c in enumerate(conditions):
         ax_psth = axes[0, col]
         ax_i = axes[1, col]
+        ax_behavior = axes[2, col]
 
         im = ax_psth.imshow(avgs[col], aspect="auto", cmap="viridis",
                             extent=extent, vmin=0, vmax=vmax)
@@ -779,12 +798,17 @@ def _plot_perturbation(light, z, meta, dt, area_names, n_per_area,
         ax_i.set_ylim(-0.05, y_light_max)
         ax_i.margins(x=0)
         ax_i.axvline(0.0, color="cyan", lw=0.6, alpha=0.5)
-        ax_i.set_xlabel("time from LED onset (s)", fontsize=7)
         ax_i.tick_params(axis="both", labelsize=6)
+
+        _plot_behavior_lines(ax_behavior, t_axis, behavior_avgs[col],
+                             behavior_names)
+        ax_behavior.axvline(0.0, color="cyan", lw=0.6, alpha=0.5)
+        ax_behavior.set_xlabel("time from LED onset (s)", fontsize=7)
 
     # First column gets a y label and per-area annotations.
     axes[0, 0].set_ylabel("neuron (grouped by area)")
     axes[1, 0].set_ylabel("i(t)")
+    axes[2, 0].set_ylabel("behavior z")
     for i, name in enumerate(area_names):
         mid = (cum[i] + cum[i + 1]) / 2
         axes[0, 0].text(-0.02, mid, name,
@@ -797,7 +821,7 @@ def _plot_perturbation(light, z, meta, dt, area_names, n_per_area,
     fig.colorbar(im, cax=cax, label="trial-avg rate (Hz)")
 
     fig.suptitle("Perturbation set — per-condition trial-averaged activity "
-                 "and example i(t) (t=0 = LED onset)", fontsize=10)
+                 "and inputs (t=0 = LED onset)", fontsize=10)
     plt.savefig(out, dpi=120, bbox_inches="tight")
     print(f"Saved {out}")
     plt.show()
@@ -817,11 +841,14 @@ if __name__ == "__main__":
     z_tr_blocks, z_te_blocks, z_pt_blocks = [], [], []
     n_per_area, area_names = [], []
     c_tr = c_te = None
+    behavior_tr = behavior_te = behavior_pt = behavior_names = None
     light = pmeta = None
     for area in VISUAL_AREAS[:3]:
         print(f"\n[{area}] loading and fitting decoder...")
         try:
-            c_tr_a, z_tr_a, c_te_a, z_te_a, _ = load_data(areas=[area])
+            (c_tr_a, z_tr_a, behavior_tr_a, c_te_a, z_te_a, behavior_te_a,
+             _area_per_neuron, _sign_per_neuron, behavior_meta) = load_data(
+                areas=[area], include_behavior=True)
         except RuntimeError as e:
             print(f"  skipped: {e}")
             per_area.append((area, 0, None, None, None, None))
@@ -836,12 +863,16 @@ if __name__ == "__main__":
         n_per_area.append(n_units); area_names.append(area)
         if c_tr is None:
             c_tr, c_te = c_tr_a, c_te_a
+            behavior_tr, behavior_te = behavior_tr_a, behavior_te_a
+            behavior_names = behavior_meta["names"].tolist()
         # Perturbation set for this area (light + meta are area-independent;
         # only z_pt_a depends on the area's units).
-        light_a, z_pt_a, meta_a = get_perturbation_trials(areas=[area])
+        light_a, z_pt_a, behavior_pt_a, meta_a = get_perturbation_trials(
+            areas=[area], include_behavior=True, behavior_stats=behavior_meta)
         z_pt_blocks.append(z_pt_a)
         if light is None:
             light, pmeta = light_a, meta_a
+            behavior_pt = behavior_pt_a
 
     z_tr = np.concatenate(z_tr_blocks, axis=1)
     z_te = np.concatenate(z_te_blocks, axis=1)
@@ -859,7 +890,9 @@ if __name__ == "__main__":
 
     # Figure 1: rasters + per-area classifier accuracy. Blocks until closed.
     _plot_rasters_and_decoding(c_tr, z_tr, c_te, z_te, DT,
+                               behavior_tr, behavior_te, behavior_names,
                                per_area, area_names, n_per_area)
 
     # Figure 2: in-block sham vs opto from the perturbation set (multi-area).
-    _plot_perturbation(light, z_pt, pmeta, DT, area_names, n_per_area)
+    _plot_perturbation(light, z_pt, behavior_pt, pmeta, DT,
+                       area_names, n_per_area, behavior_names)

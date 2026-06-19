@@ -31,13 +31,49 @@ def _share_yscale(axes):
         a.set_ylim(0, ymax * 1.05 or 1.0)
 
 
-def plot_rasters(rows, area_per_neuron, subset, title):
+def _row_behavior(behavior, side):
+    if behavior is None:
+        return None
+    if isinstance(behavior, (tuple, list)):
+        return behavior[side]
+    return behavior
+
+
+def _plot_light(ax, light):
+    if light is None:
+        return
+    iax = ax.twinx()
+    iax.plot(light, color="C1", lw=1)
+    iax.set_ylabel("LED", fontsize=7, color="C1")
+    iax.tick_params(axis="y", labelsize=6, labelcolor="C1")
+
+
+def _plot_behavior(ax, behavior, behavior_names):
+    if behavior is not None:
+        behavior = np.asarray(behavior)
+        names = (list(behavior_names) if behavior_names is not None
+                 else [f"b{k}" for k in range(behavior.shape[1])])
+        for k, name in enumerate(names):
+            ax.plot(behavior[:, k], color=f"C{k + 2}", lw=0.9,
+                    alpha=0.9, label=name)
+        ax.axhline(0.0, color="0.6", lw=0.5)
+        ax.legend(fontsize=5, loc="upper right")
+    else:
+        ax.set_axis_off()
+        return
+    ax.set_ylabel("behavior z", fontsize=8)
+    ax.tick_params(axis="both", labelsize=6)
+
+
+def plot_rasters(rows, area_per_neuron, subset, title, behavior_names=None):
     """Master raster figure shared by the live training view and the final plots.
 
-    `rows`: list of `(label, gt, gen, light)`, `gt`/`gen` shape (T, N), `light`
-    a (T,) LED trace or None. Each raster has area-labelled y-ticks; underneath,
-    the mean activity over `subset` neurons (+ the full-population mean on the
-    first / trial-averaged row) and, where `light` is given, i(t) on a twin axis.
+    `rows`: list of `(label, gt, gen, light[, behavior])`, `gt`/`gen` shape
+    (T, N), `light` a (T,) LED trace or None, and `behavior` a (T, K) input
+    trace or `(gt_behavior, gen_behavior)`. Each raster has area-labelled
+    y-ticks; underneath, the mean activity over `subset` neurons (+ the
+    full-population mean on the first / trial-averaged row), where given i(t)
+    on a twin axis, and behavior variables in their own subplot.
     All trace panels share one y-scale. Returns `(fig, gen, traces)` with
     `gen[r] = (im, subset_line, full_line, trace_ax)` (generated-side artists for
     live updates) and `traces` the list of trace axes to re-`_share_yscale`."""
@@ -45,14 +81,22 @@ def plot_rasters(rows, area_per_neuron, subset, title):
     bnd = np.concatenate([[0], np.where(apn[1:] != apn[:-1])[0] + 1, [len(apn)]])
     ticks, labels = (bnd[:-1] + bnd[1:]) / 2, apn[bnd[:-1]]
     n = len(rows)
-    fig, ax = plt.subplots(2 * n, 2, figsize=(9, 3.2 * n), squeeze=False,
-                           gridspec_kw={"height_ratios": [3, 1] * n},
+    has_behavior = any(len(row) > 4 and row[4] is not None for row in rows)
+    rows_per = 3 if has_behavior else 2
+    ratios = ([3, 1, 0.85] if has_behavior else [3, 1]) * n
+    fig, ax = plt.subplots(rows_per * n, 2,
+                           figsize=(9, (3.9 if has_behavior else 3.2) * n),
+                           squeeze=False,
+                           gridspec_kw={"height_ratios": ratios},
                            constrained_layout=True)
     gen, traces = [], []
-    for r, (label, gt, gn, light) in enumerate(rows):
+    for r, row in enumerate(rows):
+        label, gt, gn, light = row[:4]
+        behavior = row[4] if len(row) > 4 else None
         vmax = max(float(gt.max()), float(gn.max())) or 1.0   # shared L/R color scale
         for c, dat, side in ((0, gt, "ground truth"), (1, gn, "generated")):
-            top, bot = ax[2 * r, c], ax[2 * r + 1, c]
+            base = rows_per * r
+            top, bot = ax[base, c], ax[base + 1, c]
             traces.append(bot)
             im = top.imshow(dat.T, aspect="auto", vmin=0, vmax=vmax)
             top.set_title(f"{side} — {label}", fontsize=9)
@@ -64,14 +108,18 @@ def plot_rasters(rows, area_per_neuron, subset, title):
             fline, = (bot.plot(dat.mean(1), color="0.5", lw=1, ls="--", label="all")
                       if r == 0 else (None,))
             bot.set_xlim(0, dat.shape[0] - 1)
-            bot.set_xlabel("time bin"); bot.set_ylabel("mean act.", fontsize=8)
+            bot.set_ylabel("mean act.", fontsize=8)
             if r == 0 and c == 0:
                 bot.legend(fontsize=6, loc="upper right")
-            if light is not None:
-                lax = bot.twinx()
-                lax.plot(light, color="C1", lw=1)
-                lax.set_ylabel("LED", fontsize=7, color="C1")
-                lax.tick_params(axis="y", labelsize=6, labelcolor="C1")
+            _plot_light(bot, light)
+            if has_behavior:
+                bax = ax[base + 2, c]
+                _plot_behavior(bax, _row_behavior(behavior, c), behavior_names)
+                bax.set_xlim(0, dat.shape[0] - 1)
+                bax.set_xlabel("time bin")
+                bot.tick_params(labelbottom=False)
+            else:
+                bot.set_xlabel("time bin")
             if c == 1:
                 gen.append((im, sline, fline, bot))
     _share_yscale(traces)

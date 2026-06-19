@@ -79,12 +79,15 @@ def train(args):
     sign = sign_per_neuron if args.sign_constrained else None
     if args.model == "lif":
         model = LIF(n_neurons, sign_vector=sign, num_delays=args.num_delays,
-                    n_inputs=n_inputs).to(device)
+                    n_inputs=n_inputs,
+                    behavior_sigmoid=args.behavior_sigmoid).to(device)
     else:
-        model = RNN(n_neurons, sign_vector=sign, n_inputs=n_inputs).to(device)
+        model = RNN(n_neurons, sign_vector=sign, n_inputs=n_inputs,
+                    behavior_sigmoid=args.behavior_sigmoid).to(device)
     print(f"Model: {args.model}  n_neurons={n_neurons}  device={device}  "
           f"n_inputs={n_inputs}  "
           f"sign_constrained={args.sign_constrained}  "
+          f"behavior_sigmoid={args.behavior_sigmoid}  "
           f"params={sum(p.numel() for p in model.parameters() if p.requires_grad):,}")
 
     train_dl = DataLoader(TensorDataset(torch.tensor(z_tr_bin_full),
@@ -116,13 +119,17 @@ def train(args):
 
     # Live rasters; the generated (right) artists are updated in place each epoch.
     plt.ion()
+    behavior_names = behavior_meta["names"].tolist()
     ti, tj = 0, z_te_bin.shape[0] // 2
-    examples = lambda gen: [("trial-avg", z_te_bin.mean(0), gen[0], None),
-                            (f"trial {ti}", z_te_bin[ti], gen[1], None),
-                            (f"trial {tj}", z_te_bin[tj], gen[2], None)]
+    examples = lambda gen: [("trial-avg", z_te_bin.mean(0), gen[0], None,
+                             behavior_te.mean(0)),
+                            (f"trial {ti}", z_te_bin[ti], gen[1], None,
+                             behavior_te[ti]),
+                            (f"trial {tj}", z_te_bin[tj], gen[2], None,
+                             behavior_te[tj])]
     fig, gen, traces = plot_rasters(
         examples([z_te_bin.mean(0), z_te_bin[ti], z_te_bin[tj]]),
-        area_per_neuron, keep, "epoch 0")
+        area_per_neuron, keep, "epoch 0", behavior_names=behavior_names)
 
     for epoch in range(1, args.epochs + 1):
         model.train()
@@ -195,10 +202,14 @@ def train(args):
         print(f"{title} | {format_metrics(m)}")
         pairs = matched_pairs(z_data[:, :, keep], z_g[:, :, keep], feature_fun_kept, k=2)
         rows = [("trial-avg", z_data.mean(0), z_g.mean(0),
-                 None if light is None else light.mean(0))]
+                 None if light is None else light.mean(0),
+                 behavior_data.mean(0))]
         rows += [(f"gt{gj}/gen{gi}", z_data[gj], z_g[gi],
-                  None if light is None else light[gj]) for gj, gi, _ in pairs]
-        fig, _, _ = plot_rasters(rows, area_per_neuron, keep, f"{title} — {format_metrics(m)}")
+                  None if light is None else light[gj],
+                  (behavior_data[gj], behavior_data[gi])) for gj, gi, _ in pairs]
+        fig, _, _ = plot_rasters(rows, area_per_neuron, keep,
+                                 f"{title} — {format_metrics(m)}",
+                                 behavior_names=behavior_names)
         fig.savefig(os.path.join(out_dir, name), dpi=120)
 
     final_plot("test_rasters.png", z_te_bin, behavior_te, None, "test (no perturbation)")
@@ -218,6 +229,7 @@ if __name__ == "__main__":
     p.add_argument("--coeff_tm", type=float, default=0.3)
     p.add_argument("--opto_intensity", type=float, default=0.5)
     p.add_argument("--sign-constrained", action="store_true")
+    p.add_argument("--behavior-sigmoid", action="store_true")
     p.add_argument("--ideal-pv-neurons", action="store_true")
     p.add_argument("--run-dir", default=None)
     p.add_argument("--device", default="auto")
