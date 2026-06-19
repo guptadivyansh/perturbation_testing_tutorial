@@ -62,8 +62,8 @@ class RNN(nn.Module):
             self.W.data.mul_(spectral_radius_max / eig)
 
     def generate(self, B, T, device=None, perturb_current=None, external_input=None):
-        # perturb_current: (T, N) added to the pre-activation — the PV-opto hook
-        # (+ve drives a unit, large -ve silences it via the ReLU floor).
+        # perturb_current: (T, N) or (B, T, N), added to the pre-activation —
+        # the PV-opto hook (+ve drives a unit, large -ve silences via ReLU).
         device = device or next(self.parameters()).device
         if external_input is not None:
             external_input = external_input.to(device)
@@ -82,7 +82,8 @@ class RNN(nn.Module):
             if self.input_weights is not None and external_input is not None:
                 u = u + self.input_weights(external_input[:, t])
             if perturb_current is not None:
-                u = u + perturb_current[t]
+                u = u + (perturb_current[:, t, :]
+                         if perturb_current.ndim == 3 else perturb_current[t])
             x = u.clip(min=0, max=1)
             out.append(x)
         self._state = x.detach()
@@ -138,7 +139,8 @@ class LIF(RNN):
             if self.input_weights is not None and external_input is not None:
                 u = u + self.input_weights(external_input[:, t])
             if perturb_current is not None:
-                u = u + perturb_current[t]
+                u = u + (perturb_current[:, t, :]
+                         if perturb_current.ndim == 3 else perturb_current[t])
             reset = z_buffer[-1].detach() * self.v_thr
             v = self.al * v + (1 - self.al) * u - reset
             p = torch.sigmoid(self.temp * (v - self.v_thr))
